@@ -10,3 +10,4 @@ datasets
 scikit-learn
 xgboost
 joblib
+gputil

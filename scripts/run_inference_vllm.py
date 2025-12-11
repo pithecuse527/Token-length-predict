@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-import os, sys, csv, json, time, uuid, argparse
+import argparse
+import csv
+import json
 import multiprocessing as mp
-import random # Added for dataset sampling
+import os
+import random  # Added for dataset sampling
+import sys
+import time
+import uuid
 
 # Ensure spawn start method to avoid fork-related CUDA issues when running on GPU
 try:
@@ -10,7 +16,7 @@ except RuntimeError:
     # start method already set; continue
     pass
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 from vllm import LLM, SamplingParams
 from datasets import load_dataset, Dataset # Added for Hugging Face datasets
 
@@ -19,6 +25,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.append(str(SCRIPT_DIR))
 from feature_extractor import extract_prompt_features  # noqa
+
+SAFE_MAX_LEN = 4096
 
 
 def chunked(iterable, n):
@@ -35,9 +43,12 @@ def chunked(iterable, n):
 def read_prompts_csv(path: str) -> List[Dict[str, str]]:
     """Reads prompts from a local CSV file."""
     rows = []
+    basename = Path(path).stem
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        for r in reader:
+        for idx, r in enumerate(reader):
+            if not r.get("prompt_id"):
+                r["prompt_id"] = f"{basename}_{idx}"
             rows.append(r)
     return rows
 
@@ -50,7 +61,7 @@ def load_and_sample_dolly(dataset_name: str, num_prompts: int) -> List[Dict[str,
     print(f"Loading dataset: {dataset_name}...")
     
     # Load the full dataset 'train' split
-    ds: Dataset = load_dataset(dataset_name, split="train")
+    ds = cast(Dataset, load_dataset(dataset_name, split="train"))
 
     # Get unique categories (domains)
     domains = ds.unique("category")
@@ -101,6 +112,51 @@ def load_and_sample_dolly(dataset_name: str, num_prompts: int) -> List[Dict[str,
     return sampled_rows
 
 
+def default_prompt_cache_path(out_csv: str) -> Path:
+    out_path = Path(out_csv)
+    return out_path.with_suffix(out_path.suffix + ".prompts.json")
+
+
+def load_prompts_from_cache(path: Path) -> List[Dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = cast(List[Dict[str, Any]], json.load(fh))
+    print(f"Loaded {len(data)} prompts from cache {path}.")
+    return data
+
+
+def save_prompt_cache(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(list(rows), fh, ensure_ascii=False)
+    print(f"Saved {len(rows)} prompts to cache {path} for potential resume.")
+
+
+def load_prompts_from_source(args: argparse.Namespace) -> List[Dict[str, str]]:
+    if args.prompts_csv:
+        print(f"Reading prompts from CSV: {args.prompts_csv}")
+        if args.num_prompts is not None:
+            print("Warning: --num_prompts is ignored when using --prompts_csv.")
+        return read_prompts_csv(args.prompts_csv)
+
+    if args.num_prompts is None:
+        raise ValueError("--num_prompts is required when using a Hugging Face dataset.")
+
+    dataset_name = args.dataset_name or ""
+    dataset_full_name = "databricks/databricks-dolly-15k" if "dolly" in dataset_name.lower() else dataset_name
+    return load_and_sample_dolly(dataset_full_name, args.num_prompts)
+
+
+def load_existing_prompt_ids(csv_path: str) -> Set[str]:
+    prompt_ids: Set[str] = set()
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            pid = row.get("prompt_id")
+            if pid:
+                prompt_ids.add(str(pid))
+    return prompt_ids
+
+
 def write_rows_csv_batch(
     path: str,
     rows: List[Dict[str, Any]],
@@ -131,6 +187,29 @@ def write_rows_csv_batch(
         writer.writerows(rows)
 
 
+def apply_resume_filter(
+    rows: List[Dict[str, Any]], args: argparse.Namespace
+) -> Tuple[List[Dict[str, Any]], bool]:
+    if not args.resume:
+        if os.path.exists(args.out_csv):
+            os.remove(args.out_csv)
+        return rows, False
+
+    if not os.path.exists(args.out_csv):
+        raise FileNotFoundError(
+            f"Resume requested but output CSV not found at {args.out_csv}."
+        )
+
+    existing_prompt_ids = load_existing_prompt_ids(args.out_csv)
+    processed_rows = len(existing_prompt_ids)
+    print(f"Resume mode: detected {processed_rows} completed rows in {args.out_csv}.")
+
+    filtered_rows = [r for r in rows if str(r.get("prompt_id")) not in existing_prompt_ids]
+    skipped_rows = len(rows) - len(filtered_rows)
+    print(f"Skipping {skipped_rows} prompts already processed; {len(filtered_rows)} remaining.")
+    return filtered_rows, True
+
+
 def build_row(prompt_id: str, prompt: str, domain: str, source: str,
               gen: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     feats = extract_prompt_features(prompt)
@@ -155,96 +234,170 @@ def build_row(prompt_id: str, prompt: str, domain: str, source: str,
     return row
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    
-    # Use a mutually exclusive group for input source selection
-    group = ap.add_mutually_exclusive_group(required=True)
-    group.add_argument("--prompts_csv", default=None,
-                       help="Path to the input CSV file containing prompts.")
-    group.add_argument("--dataset_name", default=None,
-                       help="Hugging Face dataset name (e.g., databricks/databricks-dolly-15k)")
-                       
-    ap.add_argument("--out_csv", required=True)
-    
-    ap.add_argument("--num_prompts", type=int, default=None,
-                    help="Total number of prompts to sample from the dataset. Required if using --dataset_name.")
-                    
-    ap.add_argument("--model_name", default=None,
-                    help="Model name or path (if omitted, read from config/models.json)")
-    ap.add_argument("--batch_size", type=int, default=16, help="Parallel sequences per batch")
-    
-    # NOTE: Set default to 4096 to match Llama 2 native limit
-    ap.add_argument("--ctx_cap", type=int, default=4096, help="Soft cap on max model length for speed")
-    
-    ap.add_argument("--natural_stop", action="store_true", help="Greedy decoding (temperature=0)")
-    ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--top_p", type=float, default=0.95)
-    ap.add_argument("--max_time", type=float, default=None, help="(Not enforced per-request by vLLM)")
-    ap.add_argument("--tensor_parallel_size", type=int, default=1)
-    args = ap.parse_args()
+def resolve_model_name(args: argparse.Namespace) -> str:
+    if args.model_name:
+        return args.model_name
 
-    # -------------------------------------------------------------------------
-    # 1. Load Prompts (CSV or Dataset)
-    # -------------------------------------------------------------------------
-    
-    rows_in: List[Dict[str, str]] = []
-    
-    if args.prompts_csv:
-        print(f"Reading prompts from CSV: {args.prompts_csv}")
-        if args.num_prompts is not None:
-             print("Warning: --num_prompts is ignored when using --prompts_csv.")
-        rows_in = read_prompts_csv(args.prompts_csv)
-    
-    elif args.dataset_name:
-        if args.num_prompts is None:
-            raise ValueError("--num_prompts is required when using a Hugging Face dataset.")
-        
-        # Dolly 15k is the canonical source
-        if "dolly" in args.dataset_name.lower():
-            dataset_full_name = "databricks/databricks-dolly-15k"
-        else:
-            dataset_full_name = args.dataset_name
-
-        rows_in = load_and_sample_dolly(dataset_full_name, args.num_prompts)
-    
-    if not rows_in:
-        print("Error: No prompts loaded. Exiting.")
-        sys.exit(1)
-        
-    # -------------------------------------------------------------------------
-    # 2. Model Configuration and VLLM Initialization
-    # -------------------------------------------------------------------------
-
-    # Try to read default model from config/models.json if model_name not provided
-    chosen_model = args.model_name
     try:
-        # SCRIPT_DIR is the scripts/ directory; config is at repo_root/config/models.json
         config_path = SCRIPT_DIR.parent / "config" / "models.json"
-        if chosen_model is None and config_path.exists():
+        if config_path.exists():
             with open(config_path, "r", encoding="utf-8") as cf:
                 cfg_json = json.load(cf)
-                chosen_model = cfg_json.get("default_model")
+                model = cfg_json.get("default_model")
+                if model:
+                    return model
     except Exception:
-        chosen_model = chosen_model or None
+        pass
 
-    if chosen_model is None:
-        # fallback to a sensible default if nothing found
-        chosen_model = "meta-llama/Llama-3.1-8B-instruct"
+    return "meta-llama/Llama-3.1-8B-instruct"
 
-    print(f"Using model: {chosen_model}")
 
-    # vLLM init
-    # NOTE: Added quantization="awq" to support AWQ models like Llama-2-7B-Chat-AWQ
-    llm = LLM(
-        model=chosen_model,
+def initialize_llm(args: argparse.Namespace, model_name: str):
+    print(f"Using model: {model_name}")
+    if args.disable_awq:
+        print("AWQ quantization disabled; loading model in native precision.")
+
+    llm_kwargs: Dict[str, Any] = dict(
+        model=model_name,
         dtype="float16",
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=args.ctx_cap,
         trust_remote_code=False,
-        quantization="awq", 
     )
-    tok = llm.get_tokenizer()
+    if not args.disable_awq:
+        llm_kwargs["quantization"] = "awq"
+
+    llm = LLM(**llm_kwargs)
+    tokenizer = llm.get_tokenizer()
+    return llm, tokenizer
+
+
+def filter_prompts_by_length(
+    tokenizer,
+    rows: Sequence[Dict[str, Any]],
+    max_len: int,
+) -> Tuple[List[Dict[str, Any]], int]:
+    kept: List[Dict[str, Any]] = []
+    skipped = 0
+    for row in rows:
+        prompt = str(row.get("prompt_text", ""))
+        length = len(tokenizer.encode(prompt))
+        if length <= max_len:
+            kept.append(dict(row))
+        else:
+            skipped += 1
+    return kept, skipped
+
+
+def build_sampling_params(
+    args: argparse.Namespace,
+    tokenizer,
+    max_tokens: int,
+) -> SamplingParams:
+    stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None
+    if args.natural_stop:
+        return SamplingParams(
+            temperature=0.0,
+            top_p=1.0,
+            max_tokens=max_tokens,
+            stop_token_ids=stop_ids,
+        )
+    return SamplingParams(
+        temperature=args.temperature,
+        top_p=args.top_p,
+        max_tokens=max_tokens,
+        stop_token_ids=stop_ids,
+    )
+
+
+def batch_max_new_tokens(
+    tokenizer,
+    prompts: Sequence[str],
+    ctx_cap: int,
+) -> int:
+    lengths = [len(tokenizer.encode(p)) for p in prompts]
+    return max(1, min(ctx_cap - l - 1 for l in lengths))
+
+
+def prepare_prompt_rows(args: argparse.Namespace, cache_path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+
+    if args.resume and cache_path.exists():
+        rows = load_prompts_from_cache(cache_path)
+    elif args.resume:
+        print(
+            f"Warning: Resume requested but prompt cache not found at {cache_path}. Starting fresh run."
+        )
+
+    if not rows:
+        rows = load_prompts_from_source(args)
+        save_prompt_cache(cache_path, rows)
+
+    return rows
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run vLLM inference over prompts with optional resume support.")
+
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--prompts_csv", help="Path to the input CSV file containing prompts.")
+    source_group.add_argument(
+        "--dataset_name",
+        help="Hugging Face dataset name (e.g., databricks/databricks-dolly-15k)",
+    )
+
+    parser.add_argument("--out_csv", required=True, help="Destination CSV for inference outputs")
+    parser.add_argument(
+        "--num_prompts",
+        type=int,
+        help="Number of prompts to sample from the dataset (required when using --dataset_name)",
+    )
+    parser.add_argument("--model_name", help="Model name or path (falls back to config/models.json)")
+    parser.add_argument("--batch_size", type=int, default=16, help="Parallel sequences per batch")
+    parser.add_argument("--ctx_cap", type=int, default=SAFE_MAX_LEN, help="Soft cap on max model length")
+    parser.add_argument("--natural_stop", action="store_true", help="Enable greedy decoding (temperature=0)")
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--top_p", type=float, default=0.95)
+    parser.add_argument("--max_time", type=float, help="(Not enforced per-request by vLLM)")
+    parser.add_argument("--tensor_parallel_size", type=int, default=1)
+    parser.add_argument(
+        "--disable_awq",
+        action="store_true",
+        help="Skip requesting AWQ quantization when loading the model.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume generation by skipping prompts already present in the output CSV.",
+    )
+    parser.add_argument(
+        "--prompt_cache_path",
+        help="Optional path to store/load the sampled prompt list for resume runs.",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_arguments()
+
+    cache_path = (
+        Path(args.prompt_cache_path)
+        if args.prompt_cache_path
+        else default_prompt_cache_path(args.out_csv)
+    )
+
+    rows_in = prepare_prompt_rows(args, cache_path)
+    if not rows_in:
+        print("Error: No prompts loaded. Exiting.")
+        sys.exit(1)
+
+    rows_in, append_mode = apply_resume_filter(rows_in, args)
+    if not rows_in:
+        print("All prompts already processed. Nothing to do.")
+        return
+
+    model_name = resolve_model_name(args)
+    llm, tokenizer = initialize_llm(args, model_name)
 
     cfg = dict(
         temperature=args.temperature,
@@ -252,75 +405,27 @@ def main():
         natural_stop=args.natural_stop,
         max_time=args.max_time,
         ctx_cap=args.ctx_cap,
-        model_name=chosen_model,
+        model_name=model_name,
     )
 
-    def input_len(p: str) -> int:
-        return len(tok.encode(p))
+    print(
+        f"Filtering prompts that exceed the model's hard limit of {SAFE_MAX_LEN} tokens..."
+    )
+    rows_in, dropped = filter_prompts_by_length(tokenizer, rows_in, SAFE_MAX_LEN)
+    print(f"Dropped {dropped} long prompts. Proceeding with {len(rows_in)} prompts.")
 
-    # Define the actual safe hard limit for Llama 2 models
-    # This prevents the CUDA kernel index out-of-bounds error
-    SAFE_MAX_LEN = 4096 
-    
-    # -------------------------------------------------------------------------
-    # 3. Prompt Filtering
-    # -------------------------------------------------------------------------
-    
-    # Filter out long prompts that cause CUDA kernel crash
-    print(f"Filtering prompts that exceed the model's hard limit of {SAFE_MAX_LEN} tokens...")
-    
-    rows_filtered = []
-    long_prompts_count = 0
-    
-    for r in rows_in:
-        prompt_len = input_len(str(r["prompt_text"]))
-        # Filter: keep only prompts that fit within the native context limit
-        if prompt_len <= SAFE_MAX_LEN:
-            rows_filtered.append(r)
-        else:
-            long_prompts_count += 1
-            
-    rows_in = rows_filtered
-    print(f"Dropped {long_prompts_count} long prompts. Proceeding with {len(rows_in)} prompts.")
-    
     if not rows_in:
         print("Error: All selected prompts were too long. Exiting.")
         sys.exit(1)
-        
-    # -------------------------------------------------------------------------
-    # 4. Inference Loop
-    # -------------------------------------------------------------------------
-    
-    def batch_max_tokens(prompts: List[str]) -> int:
-        # remaining tokens headroom per prompt; take min across batch to be safe
-        lens = [input_len(p) for p in prompts]
-        # Calculate max tokens to generate, ensuring total length <= SAFE_MAX_LEN
-        return max(1, min(SAFE_MAX_LEN - l - 1 for l in lens))
+
+    def count_tokens(text: str) -> int:
+        return len(tokenizer.encode(text))
 
     total_rows = 0
-    # Optional: if file already exists, you may want to remove it to avoid appending
-    # to an old run. Comment out if you prefer appending.
-    if os.path.exists(args.out_csv):
-        os.remove(args.out_csv)
-
     for batch_idx, batch in enumerate(chunked(rows_in, args.batch_size)):
         prompts = [str(r["prompt_text"]) for r in batch]
-        max_tokens = batch_max_tokens(prompts)
-
-        if args.natural_stop:
-            sampling = SamplingParams(
-                temperature=0.0,
-                top_p=1.0,
-                max_tokens=max_tokens,
-                stop_token_ids=[tok.eos_token_id] if tok.eos_token_id is not None else None,
-            )
-        else:
-            sampling = SamplingParams(
-                temperature=args.temperature,
-                top_p=args.top_p,
-                max_tokens=max_tokens,
-                stop_token_ids=[tok.eos_token_id] if tok.eos_token_id is not None else None,
-            )
+        max_tokens = batch_max_new_tokens(tokenizer, prompts, SAFE_MAX_LEN)
+        sampling = build_sampling_params(args, tokenizer, max_tokens)
 
         t0 = time.perf_counter()
         outputs = llm.generate(prompts, sampling)
@@ -330,43 +435,46 @@ def main():
 
         for r_in, out in zip(batch, outputs):
             text = out.outputs[0].text if out.outputs else ""
-            # metrics may not always be present depending on vLLM version; compute fallbacks
             in_tokens = getattr(out.metrics, "prompt_tokens", None)
             out_tokens = getattr(out.metrics, "generated_tokens", None)
             if in_tokens is None:
-                in_tokens = input_len(r_in["prompt_text"])
+                in_tokens = count_tokens(str(r_in["prompt_text"]))
             if out_tokens is None:
-                out_tokens = input_len(text)
+                out_tokens = count_tokens(text)
 
             gen = {
                 "response_text": text,
                 "input_tokens": int(in_tokens),
                 "output_tokens": int(out_tokens),
-                "ttft_ms": None,  # not exposed in this batch API
+                "ttft_ms": None,
                 "tpot_ms": e2e_ms / max(1, int(out_tokens)),
                 "e2e_latency_ms": float(e2e_ms),
             }
-            batch_rows_out.append(build_row(
-                prompt_id=str(r_in.get("prompt_id", str(uuid.uuid4()))),
-                prompt=str(r_in["prompt_text"]),
-                domain=str(r_in.get("domain", "unknown")),
-                source=str(r_in.get("source", "synthetic")),
-                gen=gen,
-                cfg=cfg,
-            ))
+            batch_rows_out.append(
+                build_row(
+                    prompt_id=str(r_in.get("prompt_id", str(uuid.uuid4()))),
+                    prompt=str(r_in["prompt_text"]),
+                    domain=str(r_in.get("domain", "unknown")),
+                    source=str(r_in.get("source", "synthetic")),
+                    gen=gen,
+                    cfg=cfg,
+                )
+            )
 
-        # Write this batch immediately
         write_rows_csv_batch(
             args.out_csv,
             batch_rows_out,
-            write_header=(batch_idx == 0),  # header only for first batch
+            write_header=(batch_idx == 0 and not append_mode),
         )
 
         total_rows += len(batch_rows_out)
-        print(f"Processed batch {batch_idx + 1}, wrote {len(batch_rows_out)} rows (total {total_rows})")
+        print(
+            f"Processed batch {batch_idx + 1}, wrote {len(batch_rows_out)} rows (total {total_rows})"
+        )
 
     print(f"Done. Wrote {total_rows} rows to {args.out_csv}")
 
 
 if __name__ == "__main__":
     main()
+    
